@@ -56,14 +56,16 @@ class _StateWatcher:
             case WatchMethod.SERVER_SENT_EVENTS:
                 self._handling_method = self._run_for_server_sent_events()
             case _method:
-                raise NotImplementedError(f"The watching method '{_method}' is not implemented for StatusWatcher.")
+                raise NotImplementedError(
+                    f"The watching method '{_method}' is not implemented for {self.__class__.__name__}."
+                )
 
         self._loop = asyncio.new_event_loop()
 
-        self._task = self._loop.create_task(self._run(self._handling_method), name="StatusWatcher")
+        self._task = self._loop.create_task(self._run(self._handling_method), name=self.__class__.__name__)
         self._task.add_done_callback(lambda _: self._loop.stop())
         self._thread = threading.Thread(
-            target=self._loop.run_forever, name="StatusWatcher - Helper Thread", daemon=True
+            target=self._loop.run_forever, name=f"{self.__class__.__name__} - Helper Thread", daemon=True
         )
 
     def start(self):

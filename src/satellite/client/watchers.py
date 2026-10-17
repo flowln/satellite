@@ -6,8 +6,9 @@ import logging
 import threading
 import weakref
 
-import httpx
-from httpx_sse import aconnect_sse, connect_sse
+from httpx_sse import aconnect_sse
+
+from .client import AsyncClient, SyncClient
 
 logger = logging.getLogger("satellite.client.watchers")
 
@@ -22,7 +23,7 @@ class WatchMethod(Enum):
 class _StateWatcher:
     def __init__(
         self,
-        client: weakref.ReferenceType[httpx.Client | httpx.AsyncClient],
+        client: weakref.ReferenceType[SyncClient | AsyncClient],
         method: WatchMethod,
         *,
         polling_time: float | None = None,
@@ -60,6 +61,7 @@ class _StateWatcher:
         self._loop = asyncio.new_event_loop()
 
         self._task = self._loop.create_task(self._run(self._handling_method), name="StatusWatcher")
+        self._task.add_done_callback(lambda _: self._loop.stop())
         self._thread = threading.Thread(
             target=self._loop.run_forever, name="StatusWatcher - Helper Thread", daemon=True
         )
@@ -74,13 +76,14 @@ class _StateWatcher:
         """Stop monitoring changes, and close the worker thread."""
         self._finish_requested = True
 
-        if self._loop is not None and self._task is not None:
-            self._loop.call_soon_threadsafe(self._task.cancel)
-        if self._loop is not None:
-            self._loop.stop()
+        self._loop.call_soon_threadsafe(self._task.cancel)
 
         self._thread.join(timeout=timeout)
-        return self._thread.is_alive()
+        if not self._thread.is_alive():
+            logger.warning("%s: Timed out on 'stop' method while waiting for thread join.", self.__class__.__name__)
+
+            return False
+        return True
 
     def add_callback(self, callback: Callable[[dict], None], *, call_now: bool = True):
         """Add a user-defined function to be called when the relevant state has changed."""
@@ -153,10 +156,10 @@ class _StateWatcher:
 
                 break
 
-            if isinstance(client, httpx.Client):
-                response = client.get(self._polling_endpoint_name())
-            elif isinstance(client, httpx.AsyncClient):
-                response = await client.get(self._polling_endpoint_name())
+            if isinstance(client, SyncClient):
+                response = client.get_implementation(self._polling_endpoint_name())
+            elif isinstance(client, AsyncClient):
+                response = await client.get_implementation(self._polling_endpoint_name())
 
             if response.status_code != 200:
                 logger.error(
@@ -171,26 +174,15 @@ class _StateWatcher:
             self._handle_received_state_object(response.json())
 
     async def _run_for_server_sent_events(self):
-        async def _connection_method():
-            """Generator for getting a streaming connection."""
-            client = self._client_ref()
+        client = self._client_ref()
 
-            if client is None:
-                logger.warning("The httpx client object was deleted before '%s' has started.", self.__class__.__name__)
+        if client is None:
+            logger.warning("The httpx client object was deleted before '%s' has started.", self.__class__.__name__)
 
-                yield
+            return
 
-            if isinstance(client, httpx.Client):
-                with connect_sse(client, "GET", self._sse_endpoint_name()) as event_source:
-                    yield event_source
-            elif isinstance(client, httpx.AsyncClient):
-                async with aconnect_sse(client, "GET", self._sse_endpoint_name()) as event_source:
-                    yield event_source
-
-        async for event_source in _connection_method():
-            if event_source is None:
-                continue
-
+        _client = client if isinstance(client, AsyncClient) else client.base_client
+        async with aconnect_sse(_client, "GET", self._sse_endpoint_name()) as event_source:
             if event_source.response.status_code != 200:
                 logger.error(
                     "Failed to retrieve updated data from '%s' via SSE: Failed request (code %d) -> %s",

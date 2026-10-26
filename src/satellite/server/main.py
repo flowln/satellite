@@ -4,7 +4,7 @@ import os
 from typing import Any
 
 import click
-from fastapi import FastAPI, Security
+from fastapi import FastAPI
 from fastapi.openapi.utils import get_openapi
 
 from satellite.server.console import (
@@ -18,7 +18,7 @@ from .configuration import (
     parse_cli_arguments,
 )
 from .queue_manager import QueueManager
-from .security import authenticate_dependencies, get_current_user
+from .security import authenticate_dependencies
 
 
 def _create_app(*, mock_arguments: dict[str, Any] | None = None) -> FastAPI:
@@ -100,6 +100,8 @@ def _create_app(*, mock_arguments: dict[str, Any] | None = None) -> FastAPI:
     app = FastAPI(root_path=api_prefix, openapi_tags=openapi_tags)
     app.include_router(router, tags=["Security"])
 
+    _extra_manager_dependencies = []
+
     @app.get("/", include_in_schema=False)
     async def ping():
         """Test connectivity with the server. Always responds 'pong'."""
@@ -121,13 +123,11 @@ def _create_app(*, mock_arguments: dict[str, Any] | None = None) -> FastAPI:
         configuration.network.mock_arguments.update(mock_arguments or {})
 
         manager = QueueManager(manager_name, configuration)
-        router = manager.get_router()
+        router = manager.get_router(extra_dependencies=_extra_manager_dependencies)
 
-        app.include_router(
-            router, tags=[manager_name], prefix=f"/{manager_name}", dependencies=[Security(get_current_user)]
-        )
+        app.include_router(router, tags=[manager_name], prefix=f"/{manager_name}")
         if manager_name == manager_config.primary_manager:
-            app.include_router(router, dependencies=[Security(get_current_user)])
+            app.include_router(router)
 
     def _process_openapi_descriptions() -> dict[str, Any]:
         """Convert NumpyDoc-style endpoint descriptions into Markdown, so Swagger and Redoc can render it."""

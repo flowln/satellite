@@ -182,6 +182,8 @@ def _generate_async_implementation(node: ast.AsyncFunctionDef, endpoint: str, en
                     return_type_conversion=return_type_conversion,
                 )
             )
+        case "WEBSOCKET":
+            pass
         case _:
             raise RuntimeError(
                 f"Failed to generate implementation for '{endpoint}': Unrecognized type: {endpoint_type}"
@@ -213,6 +215,8 @@ def _generate_sync_implementation(node: ast.FunctionDef, endpoint: str, endpoint
                     return_type_conversion=return_type_conversion,
                 )
             )
+        case "WEBSOCKET":
+            pass
         case _:
             raise RuntimeError(
                 f"Failed to generate implementation for '{endpoint}': Unrecognized type: {endpoint_type}"
@@ -349,7 +353,8 @@ def _parse_and_generate_from_class_node(class_node: ast.ClassDef, package_root: 
                 # Keep only the docstring, and add the new logic
                 node.body = [node.body[0], _generate_async_implementation(node, endpoint, endpoint_type)]
 
-                _output_node.body.append(copy.deepcopy(node))
+                if all(x is not None for x in node.body):
+                    _output_node.body.append(copy.deepcopy(node))
             else:
                 sync_node = ast.FunctionDef(
                     node.name,
@@ -368,7 +373,8 @@ def _parse_and_generate_from_class_node(class_node: ast.ClassDef, package_root: 
                 # Keep only the docstring, and add the new logic
                 sync_node.body = [sync_node.body[0], _generate_sync_implementation(sync_node, endpoint, endpoint_type)]
 
-                _output_node.body.append(sync_node)
+                if all(x is not None for x in sync_node.body):
+                    _output_node.body.append(sync_node)
 
     for _node in class_node.body:
         match _node:

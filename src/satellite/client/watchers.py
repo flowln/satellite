@@ -2,11 +2,14 @@ from abc import abstractmethod
 import asyncio
 from collections.abc import Callable, Coroutine
 from enum import Enum, auto
+import json
 import logging
 import threading
+from typing import Self
 import weakref
 
 from httpx_sse import aconnect_sse
+from websockets.asyncio.client import connect as ws_connect
 
 from .client import AsyncClient, SyncClient
 
@@ -18,6 +21,7 @@ class WatchMethod(Enum):
 
     POLLING = auto()
     SERVER_SENT_EVENTS = auto()
+    WEBSOCKET = auto()
 
 
 class _StateWatcher:
@@ -55,6 +59,8 @@ class _StateWatcher:
                 self._handling_method = self._run_for_polling()
             case WatchMethod.SERVER_SENT_EVENTS:
                 self._handling_method = self._run_for_server_sent_events()
+            case WatchMethod.WEBSOCKET:
+                self._handling_method = self._run_for_websocket()
             case _method:
                 raise NotImplementedError(
                     f"The watching method '{_method}' is not implemented for {self.__class__.__name__}."
@@ -68,6 +74,25 @@ class _StateWatcher:
             target=self._loop.run_forever, name=f"{self.__class__.__name__} - Helper Thread", daemon=True
         )
 
+    @classmethod
+    def for_client(
+        cls, client: SyncClient | AsyncClient, method: WatchMethod, *, polling_time: float | None = None
+    ) -> Self:
+        """
+        Instantiate a watcher for the given client.
+
+        Parameters
+        ----------
+        client : httpx client
+            The base client object to use when making network operations.
+        method : WatchMethod
+            The implementation method to be used for monitoring changes.
+        polling_time : float, optional
+            Time between sucessive polls to the server API, in seconds.
+            Used in the 'POLLING' method, ignored otherwise.
+        """
+        return cls(weakref.ref(client), method, polling_time=polling_time)
+
     def start(self):
         """Start monitoring changes in a separate thread. This can only be called once per object."""
         self._finish_requested = False
@@ -78,13 +103,16 @@ class _StateWatcher:
         """Stop monitoring changes, and close the worker thread."""
         self._finish_requested = True
 
-        self._loop.call_soon_threadsafe(self._task.cancel)
+        if not self._task.done():
+            self._loop.call_soon_threadsafe(self._task.cancel)
 
         self._thread.join(timeout=timeout)
-        if not self._thread.is_alive():
+        if self._thread.is_alive():
             logger.warning("%s: Timed out on 'stop' method while waiting for thread join.", self.__class__.__name__)
 
             return False
+
+        self._loop.close()
         return True
 
     def add_callback(self, callback: Callable[[dict], None], *, call_now: bool = True):
@@ -104,6 +132,10 @@ class _StateWatcher:
 
     @abstractmethod
     def _sse_endpoint_name(self) -> str:
+        raise NotImplementedError
+
+    @abstractmethod
+    def _websocket_endpoint_name(self) -> str:
         raise NotImplementedError
 
     @abstractmethod
@@ -147,6 +179,16 @@ class _StateWatcher:
             logger.exception("%s: Exception raised during execution.", self.__class__.__name__, exc_info=exc)
         finally:
             logger.debug("%s: Exiting thread loop...", self.__class__.__name__)
+
+            try:
+                # Give a chance for pending tasks to finish execution orderly.
+                async with asyncio.timeout(1.0):
+                    remaining_tasks = [
+                        _t for _t in asyncio.all_tasks(self._loop) if not _t.done() and _t is not self._task
+                    ]
+                    await asyncio.gather(*remaining_tasks)
+            except TimeoutError:
+                pass
 
     async def _run_for_polling(self):
         while not self._finish_requested:
@@ -199,15 +241,46 @@ class _StateWatcher:
                 async for event in event_source.aiter_sse():
                     self._handle_received_state_object(event.json())
 
+    async def _run_for_websocket(self):
+        client = self._client_ref()
+
+        if client is None:
+            logger.warning("The httpx client object was deleted before '%s' has started.", self.__class__.__name__)
+
+            return
+
+        _address = str(client.base_address.copy_with(scheme="ws", path=self._websocket_endpoint_name()))
+        logger.debug("Connecting to WebSocket at '%s'...", _address)
+        async for ws_client in ws_connect(
+            _address, logger=logger, open_timeout=2.0, ping_timeout=2.0, close_timeout=1.0
+        ):
+            async for raw_message in ws_client:
+                message: dict = json.loads(raw_message)
+                message.pop("ping", None)
+
+                if len(message) == 0:
+                    continue
+
+                self._handle_received_state_object(message)
+
 
 class StatusWatcher(_StateWatcher):
-    """Threaded watcher object for monitoring changes in the global 'status' state on the remote server."""
+    """
+    Threaded watcher object for monitoring changes in the global 'status' state on the remote server.
+
+    Examples
+    --------
+    >>> watcher = StatusWatcher()
+    """
 
     def _polling_endpoint_name(self) -> str:
         return "/status"
 
     def _sse_endpoint_name(self) -> str:
         return "/status/stream"
+
+    def _websocket_endpoint_name(self) -> str:
+        return "/status/ws"
 
     def _uid_response_field(self) -> str:
         return "status_uid"
@@ -223,6 +296,9 @@ class ConsoleWatcher(_StateWatcher):
 
     def _sse_endpoint_name(self) -> str:
         return "/console_output/stream"
+
+    def _websocket_endpoint_name(self) -> str:
+        return "/console_output/ws"
 
     def _uid_response_field(self) -> str:
         return "last_msg_uid"

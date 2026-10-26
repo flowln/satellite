@@ -13,6 +13,7 @@ dependencies = [
     "httpx-sse~=0.4.3",
     "numpydoc",
     "pydantic",
+    "websockets",
 ]
 dynamic = ["version"]
 readme = "README.md"

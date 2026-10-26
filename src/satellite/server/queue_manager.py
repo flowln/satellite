@@ -1,11 +1,23 @@
 import asyncio
 from collections.abc import AsyncIterable, Callable
+from contextlib import asynccontextmanager
 from functools import partial, update_wrapper, wraps
 import logging
 from typing import Annotated, Literal, no_type_check
 from uuid import UUID, uuid4 as create_uuid
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Security, status
+from fastapi import (
+    APIRouter,
+    Body,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Security,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 
 from satellite.server.configuration import ManagerConfiguration
@@ -69,7 +81,7 @@ from .environment import (
 API_ROUTES: list[tuple[str, Callable, tuple, dict]] = []
 
 
-def _endpoint(method: Literal["GET", "POST"], *w_args, **w_kwargs):
+def _endpoint(method: Literal["GET", "POST", "WEBSOCKET"], *w_args, **w_kwargs):
     def __wrapper(func: Callable):
         global API_ROUTES
         API_ROUTES.append((method.lower(), func, w_args, w_kwargs))
@@ -94,6 +106,36 @@ def post_endpoint(*w_args, **w_kwargs):  # noqa
     return _endpoint("POST", *w_args, **w_kwargs)
 
 
+@wraps(APIRouter.websocket)
+def websocket_endpoint(*w_args, **w_kwargs):  # noqa
+    return _endpoint("WEBSOCKET", *w_args, **w_kwargs)
+
+
+@asynccontextmanager
+async def ws_ping_task(websocket: WebSocket, interval: float):
+    """Execute a WebSocket task with background periodic pinging."""
+    _break_flag = asyncio.Event()
+
+    async def _send_ping():
+        while True:
+            await asyncio.sleep(interval)
+
+            # NOTE: This needs to occur so we have a chance to raise the
+            # disconnection exception even if we aren't sending anything.
+            try:
+                await websocket.send_text("""{"ping": ""}""")
+            except WebSocketDisconnect:
+                _break_flag.set()
+
+    _ping_task = asyncio.create_task(_send_ping(), name="Websocket - Ping task")
+
+    try:
+        yield _break_flag
+    finally:
+        if not _ping_task.done():
+            _ping_task.cancel()
+
+
 class QueueManager:
     """
     A manager for a queue of plans and instructions.
@@ -103,6 +145,9 @@ class QueueManager:
     Aside from that, this manager also has HTTP endpoint definitions, and responds to them in order
     to enable communication with remote clients, applying operations as needed.
     """
+
+    WEBSOCKET_PING_INTERVAL: float = 5.0
+    """Interval (s) to send ping messages via websocket when no new update is sent."""
 
     @no_type_check
     def __init__(self, name: str, configuration: ManagerConfiguration):
@@ -132,7 +177,7 @@ class QueueManager:
         """Unique ID associated with this manager."""
         return str(self._uuid)
 
-    def get_router(self) -> APIRouter:
+    def get_router(self, extra_dependencies: list | None = None) -> APIRouter:
         """Retrieve an APIRouter for interaction with this queue manager."""
         if self._router is not None:
             return self._router
@@ -144,11 +189,13 @@ class QueueManager:
             endpoint = update_wrapper(endpoint, func, assigned=("__doc__", "__name__", "__qualname__"))
             del endpoint.__wrapped__
 
-            extra_dependencies = [Depends(self._validate_lock_key)]
-            if "dependencies" in kwargs:
-                kwargs["dependencies"].extend(extra_dependencies)
-            else:
-                kwargs["dependencies"] = extra_dependencies
+            if method != "websocket":
+                if extra_dependencies is None:
+                    extra_dependencies = []
+                if "dependencies" in kwargs:
+                    kwargs["dependencies"].extend(extra_dependencies)
+                else:
+                    kwargs["dependencies"] = extra_dependencies
 
             getattr(self._router, method)(*args, **kwargs)(endpoint)
 
@@ -443,6 +490,30 @@ class QueueManager:
                 yield self._status
 
             await asyncio.sleep(0.250)
+
+    @websocket_endpoint("/status/ws")
+    async def status_websocket(self, websocket: WebSocket):
+        """
+        Retrieve the current state of the manager.
+
+        This is a WebSocket implementation, where the status object is
+        sent as a JSON object every time it changes.
+        """
+        await websocket.accept()
+
+        last_status_uid = None
+
+        async with ws_ping_task(websocket, self.WEBSOCKET_PING_INTERVAL) as _flag:
+            while not _flag.is_set():
+                if self._status.status_uid != last_status_uid:
+                    last_status_uid = self._status.status_uid
+
+                    try:
+                        await websocket.send_text(self._status.model_dump_json())
+                    except WebSocketDisconnect:
+                        break
+
+                await asyncio.sleep(0.100)
 
     @post_endpoint("/status/update_uid", include_in_schema=False)
     async def status_update_uid(self) -> None:
@@ -1853,6 +1924,40 @@ class QueueManager:
                 yield ServerSentEvent(data=new_console_response, id=str(current_console_uid))
 
             await asyncio.sleep(0.250)
+
+    @websocket_endpoint("/console_output/ws")
+    async def get_console_output_websocket(self, websocket: WebSocket):
+        """
+        Retrieve the most recent lines of logging / console output, generated after some point.
+
+        This is a WebSocket implementation, where the console lines are sent as JSON objects
+        every time it changes.
+        """
+        await websocket.accept()
+
+        log_centralizer = get_global_log_centralizer()
+
+        last_console_uid = None
+
+        async with ws_ping_task(websocket, self.WEBSOCKET_PING_INTERVAL) as _flag:
+            while not _flag.is_set():
+                current_console_uid = log_centralizer.get_uid_for_queue(self._name)
+                while last_console_uid != current_console_uid:
+                    new_console_lines = log_centralizer.lookup_queue_by_uid(self._name, last_console_uid)
+                    if new_console_lines is None:
+                        break
+
+                    new_console_response = LatestConsoleResponse(last_msg_uid=current_console_uid)
+                    new_console_response.lines = new_console_lines
+
+                    last_console_uid = current_console_uid
+
+                    try:
+                        await websocket.send_text(new_console_response.model_dump_json())
+                    except WebSocketDisconnect:
+                        return
+
+                await asyncio.sleep(0.100)
 
     @get_endpoint("/console_output/uid", dependencies=[Security(get_current_user, scopes=["read:console"])])
     async def get_console_output_uid(self) -> ConsoleUidResponse:

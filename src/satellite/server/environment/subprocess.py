@@ -1,7 +1,5 @@
 import asyncio
-from collections import namedtuple
 from collections.abc import Callable
-import enum
 import faulthandler
 import logging
 import logging.config
@@ -14,8 +12,7 @@ import sys
 import threading
 import time as ttime
 from traceback import format_exception
-from typing import Any, TypedDict, no_type_check
-from uuid import UUID
+from typing import Any, no_type_check
 
 from bluesky import RunEngine
 from bluesky.protocols import HasName
@@ -25,18 +22,47 @@ from bluesky.run_engine import (
 )
 from bluesky.utils import RunEngineInterrupted, is_plan
 
-from ..annotations import (
+from ...annotations import (
     DeviceAnnotation,
     PlanAnnotation,
     generate_annotation_for_device,
     generate_annotation_for_plan,
 )
-from ..models import HistoryItem, QueueItem, create_uuid
-from .configuration import (
+from ...models import HistoryItem, QueueItem, create_uuid
+from ..configuration import (
     ManagerConfiguration,
     load_manager_configuration,
 )
-from .ipc import IPCCommunicationPair, create_streams_from_event_loop
+from ..ipc import IPCCommunicationPair, create_streams_from_event_loop
+from .interface import (
+    AbortExecution,
+    AbortExecutionResult,
+    CloseEnvironment,
+    CloseEnvironmentResult,
+    ExecutionInformation,
+    HaltExecution,
+    HaltExecutionResult,
+    HealthCheckStatus,
+    HealthStatus,
+    ListExecutingRuns,
+    ListExecutingRunsResult,
+    PauseExecution,
+    PauseExecutionResult,
+    ProvidedItemFinished,
+    ResumeExecution,
+    ResumeExecutionResult,
+    RetrieveAllDeviceAnnotations,
+    RetrieveAllDeviceAnnotationsResult,
+    RetrieveAllPlanAnnotations,
+    RetrieveAllPlanAnnotationsResult,
+    RunEnginePaused,
+    RunEngineResumed,
+    RunInformation,
+    RunProvidedItem,
+    RunProvidedItemResponse,
+    StopExecution,
+    StopExecutionResult,
+)
 
 
 def get_bluesky_event_loop() -> asyncio.AbstractEventLoop:
@@ -44,72 +70,6 @@ def get_bluesky_event_loop() -> asyncio.AbstractEventLoop:
     _loop = _get_bluesky_event_loop()
     _loop.set_debug(True)
     return _loop
-
-
-HealthCheckStatus = namedtuple("HealthCheckStatus", ("status",))
-
-CloseEnvironment = namedtuple("CloseEnvironment", ("uuid",))
-CloseEnvironmentResult = namedtuple("CloseEnvironmentResult", ("uuid",))
-
-RetrieveAllPlanAnnotations = namedtuple("RetrieveAllPlanAnnotations", ("uuid",))
-RetrieveAllPlanAnnotationsResult = namedtuple("RetrieveAllPlanAnnotationsResult", ("uuid", "value"))
-
-RetrieveAllDeviceAnnotations = namedtuple("RetrieveAllDeviceAnnotations", ("uuid",))
-RetrieveAllDeviceAnnotationsResult = namedtuple("RetrieveAllDeviceAnnotationsResult", ("uuid", "value"))
-
-RunProvidedItem = namedtuple("RunProvidedItem", ("uuid", "item"))
-RunProvidedItemResponse = namedtuple("RunProvidedItemResponse", ("uuid"))
-
-ProvidedItemFinished = namedtuple("ProvidedItemFinished", ("uuid", "item", "stop_queue"), defaults=(None, None, False))
-
-PauseExecution = namedtuple("PauseExecution", ("uuid", "is_deferred"))
-PauseExecutionResult = namedtuple("PauseExecutionResult", ("uuid", "succeeded", "fail_message"))
-RunEnginePaused = namedtuple("RunEnginePaused", ())
-
-ResumeExecution = namedtuple("ResumeExecution", ("uuid",))
-ResumeExecutionResult = namedtuple("ResumeExecutionResult", ("uuid", "succeeded", "fail_message"))
-RunEngineResumed = namedtuple("RunEngineResumed", ())
-
-StopExecution = namedtuple("StopExecution", ("uuid",))
-StopExecutionResult = namedtuple("StopExecutionResult", ("uuid", "succeeded", "fail_message"))
-
-AbortExecution = namedtuple("AbortExecution", ("uuid",))
-AbortExecutionResult = namedtuple("AbortExecutionResult", ("uuid", "succeeded", "fail_message"))
-
-HaltExecution = namedtuple("HaltExecution", ("uuid",))
-HaltExecutionResult = namedtuple("HaltExecutionResult", ("uuid", "succeeded", "fail_message"))
-
-ListExecutingRuns = namedtuple("ListExecutingRuns", ("uuid", "include_open", "include_closed"))
-ListExecutingRunsResult = namedtuple("ListExecutingRunsResult", ("uuid", "run_list", "run_list_uid"))
-
-
-class HealthStatus(enum.IntEnum):
-    """Current status of the environment."""
-
-    Opening = enum.auto()
-    Closing = enum.auto()
-    Idle = enum.auto()
-    Running = enum.auto()
-
-
-class RunInformation(TypedDict):
-    """Information about an individual bluesky run."""
-
-    has_finished: bool
-    """Whether this run has already finished all execution."""
-
-    streams: list[str]
-    """Names of streams that have been opened by this run."""
-
-
-class ExecutionInformation(TypedDict):
-    """Information about some item execution."""
-
-    uid: UUID
-    """Unique identifier for the current execution state."""
-
-    runs: dict[str, RunInformation]
-    """Relationship between run UUIDs and their stream information."""
 
 
 VALID_STARTUP_FILE_PATTERN = re.compile(r"(\d){1,3}.+\.i?py")

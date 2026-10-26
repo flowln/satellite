@@ -17,15 +17,18 @@ dynamic = ["version"]
 readme = "README.md"
 
 [project.optional-dependencies]
+environment = [
+    "bluesky",
+]
 server = [
     "fastapi[standard-no-fastapi-cloud-cli]",
-    "bluesky",
     "pyyaml",
     "redis[hiredis]",
     "pyjwt",
     "ldap3",
 ]
 dev = [
+    "satellite[environment,server]",
     "anyio",
     "fakeredis[json]",
     "pre-commit",
@@ -33,7 +36,7 @@ dev = [
     "ruff~=0.16.0",  # Semi-fixed to avoid arbitrary formatting changes.
 ]
 all = [
-    "satellite[server,dev]"
+    "satellite[dev]"
 ]
 
 [project.scripts]

@@ -42,13 +42,13 @@ def bad_stuck_plan():
 
 def plan_with_various_runs():
     yield from bps.open_run()
-    yield from bps.sleep(0.5)
+    yield from bps.sleep(1.0)
     yield from bps.close_run()
 
-    yield from bps.sleep(0.5)
+    yield from bps.sleep(1.0)
 
     yield from bps.open_run()
-    yield from bps.sleep(0.5)
+    yield from bps.sleep(1.0)
     yield from bps.close_run()
 
 

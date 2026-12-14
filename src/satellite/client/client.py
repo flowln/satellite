@@ -96,7 +96,6 @@ class AsyncClient(BaseAsyncClient):
                 query_parameters.pop("lock_key", None)
             else:
                 query_parameters["lock_key"] = self.lock_key
-        print(type(query_parameters.get("lock_key")))
         return query_parameters
 
     async def get_implementation(self, endpoint: str, **kwargs) -> httpx.Response:

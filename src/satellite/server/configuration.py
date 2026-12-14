@@ -44,7 +44,7 @@ def parse_cli_arguments():
 
 
 class _ManagerAuthenticationProvider(BaseModel):
-    model_config = ConfigDict(use_attribute_docstrings=True, serialize_by_alias=True, extra="ignore")
+    model_config = ConfigDict(use_attribute_docstrings=True, extra="ignore", serialize_by_alias=True)
 
     provider_name: str = Field(alias="provider")
     """Human-friendly name of the authentication provider."""
@@ -80,7 +80,7 @@ class _ManagerAuthenticationProvider(BaseModel):
 
 
 class _ManagerAuthenticationSection(BaseModel):
-    model_config = ConfigDict(use_attribute_docstrings=True, serialize_by_alias=True, extra="ignore")
+    model_config = ConfigDict(use_attribute_docstrings=True, extra="ignore", serialize_by_alias=True)
 
     secret_keys: list[str] | None = Field(alias="secret_key", default=None)
     """
@@ -187,7 +187,7 @@ class _ManagerResourceAuthorizationPolicy(BaseModel):
 
 
 class _ManagerAuthorizationSection(BaseModel):
-    model_config = ConfigDict(use_attribute_docstrings=True, serialize_by_alias=True, extra="ignore")
+    model_config = ConfigDict(use_attribute_docstrings=True, extra="ignore", serialize_by_alias=True)
 
     api_access_authorization: _ManagerAPIAuthorizationPolicy = Field(
         alias="api_access", default=_ManagerAPIAuthorizationPolicy()
@@ -201,7 +201,7 @@ class _ManagerAuthorizationSection(BaseModel):
 
 
 class _ManagerNetworkSection(BaseModel):
-    model_config = ConfigDict(use_attribute_docstrings=True, extra="ignore")
+    model_config = ConfigDict(use_attribute_docstrings=True, extra="ignore", serialize_by_alias=True)
 
     persistence_backend: Literal["none", "redis"] = Field(default="redis", frozen=True)
     """Which method will be used to persist data across restarts."""
@@ -224,7 +224,7 @@ class _ManagerNetworkSection(BaseModel):
 
 
 class _ManagerOperationSection(BaseModel):
-    model_config = ConfigDict(use_attribute_docstrings=True, extra="ignore", frozen=True)
+    model_config = ConfigDict(use_attribute_docstrings=True, extra="ignore", serialize_by_alias=True)
 
     print_console_output: bool = Field(default=False)
     """Whether to print the output of the environment to the main process's stdout / stderr."""
@@ -248,7 +248,7 @@ class _ManagerOperationSection(BaseModel):
 
 
 class _ManagerStartupSection(BaseModel):
-    model_config = ConfigDict(use_attribute_docstrings=True, extra="ignore")
+    model_config = ConfigDict(use_attribute_docstrings=True, extra="ignore", serialize_by_alias=True)
 
     startup_directory: Path | None = Field(alias="startup_dir", default=None)
     """Directory path from with to load new environments."""
@@ -257,7 +257,7 @@ class _ManagerStartupSection(BaseModel):
 class ManagerConfiguration(BaseModel):
     """Base model for all application-wide configuration."""
 
-    model_config = ConfigDict(use_attribute_docstrings=True, extra="ignore")
+    model_config = ConfigDict(use_attribute_docstrings=True, extra="ignore", serialize_by_alias=True)
 
     authentication: _ManagerAuthenticationSection = Field(default=_ManagerAuthenticationSection())
     """Default 'authentication' section for all managers."""
@@ -344,7 +344,7 @@ def load_manager_configuration() -> ManagerConfiguration:
 
         raise
 
-    configuration = ManagerConfiguration.model_validate(parsed_data, by_alias=True)
+    configuration = ManagerConfiguration.model_validate(parsed_data)
 
     if len(configuration.managers) == 0:
         configuration.managers["queue"] = configuration.model_copy(deep=True)

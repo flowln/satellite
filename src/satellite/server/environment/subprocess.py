@@ -1,7 +1,5 @@
 import asyncio
-from collections import namedtuple
 from collections.abc import Callable
-import enum
 import faulthandler
 import logging
 import logging.config
@@ -14,8 +12,7 @@ import sys
 import threading
 import time as ttime
 from traceback import format_exception
-from typing import Any, TypedDict, no_type_check
-from uuid import UUID
+from typing import Any, no_type_check
 
 from bluesky import RunEngine
 from bluesky.protocols import HasName
@@ -25,18 +22,47 @@ from bluesky.run_engine import (
 )
 from bluesky.utils import RunEngineInterrupted, is_plan
 
-from ..annotations import (
+from ...annotations import (
     DeviceAnnotation,
     PlanAnnotation,
     generate_annotation_for_device,
     generate_annotation_for_plan,
 )
-from ..models import HistoryItem, QueueItem, create_uuid
-from .configuration import (
+from ...models import HistoryItem, QueueItem, create_uuid
+from ..configuration import (
     ManagerConfiguration,
     load_manager_configuration,
 )
-from .ipc import IPCCommunicationPair, create_streams_from_event_loop
+from ..ipc import IPCCommunicationPair, create_streams_from_event_loop
+from .interface import (
+    AbortExecution,
+    AbortExecutionResult,
+    CloseEnvironment,
+    CloseEnvironmentResult,
+    ExecutionInformation,
+    HaltExecution,
+    HaltExecutionResult,
+    HealthCheckStatus,
+    HealthStatus,
+    ListExecutingRuns,
+    ListExecutingRunsResult,
+    PauseExecution,
+    PauseExecutionResult,
+    ProvidedItemFinished,
+    ResumeExecution,
+    ResumeExecutionResult,
+    RetrieveAllDeviceAnnotations,
+    RetrieveAllDeviceAnnotationsResult,
+    RetrieveAllPlanAnnotations,
+    RetrieveAllPlanAnnotationsResult,
+    RunEnginePaused,
+    RunEngineResumed,
+    RunInformation,
+    RunProvidedItem,
+    RunProvidedItemResponse,
+    StopExecution,
+    StopExecutionResult,
+)
 
 
 def get_bluesky_event_loop() -> asyncio.AbstractEventLoop:
@@ -44,72 +70,6 @@ def get_bluesky_event_loop() -> asyncio.AbstractEventLoop:
     _loop = _get_bluesky_event_loop()
     _loop.set_debug(True)
     return _loop
-
-
-HealthCheckStatus = namedtuple("HealthCheckStatus", ("status",))
-
-CloseEnvironment = namedtuple("CloseEnvironment", ("uuid",))
-CloseEnvironmentResult = namedtuple("CloseEnvironmentResult", ("uuid",))
-
-RetrieveAllPlanAnnotations = namedtuple("RetrieveAllPlanAnnotations", ("uuid",))
-RetrieveAllPlanAnnotationsResult = namedtuple("RetrieveAllPlanAnnotationsResult", ("uuid", "value"))
-
-RetrieveAllDeviceAnnotations = namedtuple("RetrieveAllDeviceAnnotations", ("uuid",))
-RetrieveAllDeviceAnnotationsResult = namedtuple("RetrieveAllDeviceAnnotationsResult", ("uuid", "value"))
-
-RunProvidedItem = namedtuple("RunProvidedItem", ("uuid", "item"))
-RunProvidedItemResponse = namedtuple("RunProvidedItemResponse", ("uuid"))
-
-ProvidedItemFinished = namedtuple("ProvidedItemFinished", ("uuid", "item", "stop_queue"), defaults=(None, None, False))
-
-PauseExecution = namedtuple("PauseExecution", ("uuid", "is_deferred"))
-PauseExecutionResult = namedtuple("PauseExecutionResult", ("uuid", "succeeded", "fail_message"))
-RunEnginePaused = namedtuple("RunEnginePaused", ())
-
-ResumeExecution = namedtuple("ResumeExecution", ("uuid",))
-ResumeExecutionResult = namedtuple("ResumeExecutionResult", ("uuid", "succeeded", "fail_message"))
-RunEngineResumed = namedtuple("RunEngineResumed", ())
-
-StopExecution = namedtuple("StopExecution", ("uuid",))
-StopExecutionResult = namedtuple("StopExecutionResult", ("uuid", "succeeded", "fail_message"))
-
-AbortExecution = namedtuple("AbortExecution", ("uuid",))
-AbortExecutionResult = namedtuple("AbortExecutionResult", ("uuid", "succeeded", "fail_message"))
-
-HaltExecution = namedtuple("HaltExecution", ("uuid",))
-HaltExecutionResult = namedtuple("HaltExecutionResult", ("uuid", "succeeded", "fail_message"))
-
-ListExecutingRuns = namedtuple("ListExecutingRuns", ("uuid", "include_open", "include_closed"))
-ListExecutingRunsResult = namedtuple("ListExecutingRunsResult", ("uuid", "run_list", "run_list_uid"))
-
-
-class HealthStatus(enum.IntEnum):
-    """Current status of the environment."""
-
-    Opening = enum.auto()
-    Closing = enum.auto()
-    Idle = enum.auto()
-    Running = enum.auto()
-
-
-class RunInformation(TypedDict):
-    """Information about an individual bluesky run."""
-
-    has_finished: bool
-    """Whether this run has already finished all execution."""
-
-    streams: list[str]
-    """Names of streams that have been opened by this run."""
-
-
-class ExecutionInformation(TypedDict):
-    """Information about some item execution."""
-
-    uid: UUID
-    """Unique identifier for the current execution state."""
-
-    runs: dict[str, RunInformation]
-    """Relationship between run UUIDs and their stream information."""
 
 
 VALID_STARTUP_FILE_PATTERN = re.compile(r"(\d){1,3}.+\.i?py")
@@ -211,6 +171,7 @@ class EnvironmentProcess:
             self._connection_host, self._connection_port
         )
         self._conn = IPCCommunicationPair(reader, writer, loop=connection_loop)
+        self._conn.start_background_reader()
 
         await self._conn.send_message(HealthCheckStatus(HealthStatus.Opening))
 
@@ -231,7 +192,7 @@ class EnvironmentProcess:
 
     async def _poll_for_messages(self):
         """Periodically poll for new incoming messages."""
-        enqueued_message = await self._conn.read_message()
+        enqueued_message = await self._conn.read_message(timeout=0.1)
         if enqueued_message is None:
             return
 
@@ -250,12 +211,12 @@ class EnvironmentProcess:
                 annotations = self._available_device_annotations
                 await self._conn.send_message(RetrieveAllDeviceAnnotationsResult(uuid, annotations))
             case RunProvidedItem(uuid, item):
+                await self._conn.send_message(RunProvidedItemResponse(uuid, item.execute_method))
+
                 future = asyncio.run_coroutine_threadsafe(self._run_item(item), self._event_loop)
 
                 self._scheduled_futures.add(future)
                 future.add_done_callback(self._scheduled_futures.discard)
-
-                await self._conn.send_message(RunProvidedItemResponse(uuid))
             case PauseExecution(uuid, is_deferred):
                 if self._run_engine is None:
                     msg = "Failed to pause plan execution: No run engine is available."
@@ -263,6 +224,8 @@ class EnvironmentProcess:
 
                     await self._conn.send_message(PauseExecutionResult(uuid, False, msg))
                     return
+
+                await self._conn.send_message(PauseExecutionResult(uuid, True, None))
 
                 # Run in the bluesky event loop because we're stuck running the RunEngine
                 future = asyncio.run_coroutine_threadsafe(
@@ -277,8 +240,6 @@ class EnvironmentProcess:
                         self._conn.send_message(RunEnginePaused()), self._event_loop
                     )
                 )
-
-                await self._conn.send_message(PauseExecutionResult(uuid, True, None))
             case ResumeExecution(uuid):
                 if self._run_engine is None:
                     raise RuntimeError
@@ -290,12 +251,12 @@ class EnvironmentProcess:
                     await self._conn.send_message(ResumeExecutionResult(uuid, False, msg))
                     return
 
+                await self._conn.send_message(ResumeExecutionResult(uuid, True, None))
+
                 future = asyncio.run_coroutine_threadsafe(self._resume_plan(), self._event_loop)
 
                 self._scheduled_futures.add(future)
                 future.add_done_callback(self._scheduled_futures.discard)
-
-                await self._conn.send_message(ResumeExecutionResult(uuid, True, None))
             case StopExecution(uuid):
                 if self._run_engine is None:
                     msg = "Failed to stop plan execution: No run engine is available."
@@ -311,12 +272,12 @@ class EnvironmentProcess:
                     await self._conn.send_message(StopExecutionResult(uuid, False, msg))
                     return
 
+                await self._conn.send_message(StopExecutionResult(uuid, True, None))
+
                 future = asyncio.run_coroutine_threadsafe(self._stop_plan(), self._event_loop)
 
                 self._scheduled_futures.add(future)
                 future.add_done_callback(self._scheduled_futures.discard)
-
-                await self._conn.send_message(StopExecutionResult(uuid, True, None))
             case AbortExecution(uuid):
                 if self._run_engine is None:
                     msg = "Failed to abort plan execution: No run engine is available."
@@ -332,12 +293,12 @@ class EnvironmentProcess:
                     await self._conn.send_message(AbortExecutionResult(uuid, False, msg))
                     return
 
+                await self._conn.send_message(AbortExecutionResult(uuid, True, None))
+
                 future = asyncio.run_coroutine_threadsafe(self._stop_plan(abort=True), self._event_loop)
 
                 self._scheduled_futures.add(future)
                 future.add_done_callback(self._scheduled_futures.discard)
-
-                await self._conn.send_message(AbortExecutionResult(uuid, True, None))
             case HaltExecution(uuid):
                 if self._run_engine is None:
                     msg = "Failed to halt plan execution: No run engine is available."
@@ -353,12 +314,12 @@ class EnvironmentProcess:
                     await self._conn.send_message(HaltExecutionResult(uuid, False, msg))
                     return
 
+                await self._conn.send_message(HaltExecutionResult(uuid, True, None))
+
                 future = asyncio.run_coroutine_threadsafe(self._stop_plan(halt=True), self._event_loop)
 
                 self._scheduled_futures.add(future)
                 future.add_done_callback(self._scheduled_futures.discard)
-
-                await self._conn.send_message(HaltExecutionResult(uuid, True, None))
             case ListExecutingRuns(uuid, include_open, include_closed):
                 run_uuids = []
 

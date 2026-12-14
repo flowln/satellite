@@ -11,7 +11,6 @@ import pickle
 from types import SimpleNamespace
 from typing import Any
 
-from bluesky.protocols import Movable, Readable
 from numpydoc.docscrape import FunctionDoc, ParseError
 from pydantic import (
     BaseModel,
@@ -25,6 +24,26 @@ from pydantic import (
 )
 
 logger = logging.getLogger("satellite.annotations")
+
+try:
+    from bluesky.protocols import Movable, Readable
+except ImportError:
+    from typing import Any, Protocol
+
+    class Movable(Protocol):
+        """Basic 'Movable' interface."""
+
+        def set(self, *args) -> Any:
+            """Move device to a position."""
+
+    class Readable(Protocol):
+        """Basic 'Readable' interface."""
+
+        def describe(self) -> Any:
+            """Describe read data from a device."""
+
+        def read(self) -> Any:
+            """Read data from a device."""
 
 
 BLUESKY_PROTOCOL_VARIANTS = {

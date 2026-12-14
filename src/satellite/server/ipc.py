@@ -61,7 +61,7 @@ class IPCCommunicationPair:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         *,
-        loop: asyncio.AbstractEventLoop | None = None,
+        loop: asyncio.AbstractEventLoop,
     ):
         """Helper object for managing an IPC connection with a remote client."""
         self._reader = reader
@@ -70,50 +70,52 @@ class IPCCommunicationPair:
         self._message_buffer_lock = threading.Lock()
         self._buffered_messages = deque()
 
-        self._read_loop: asyncio.AbstractEventLoop | None = loop
+        self._read_loop: asyncio.AbstractEventLoop = loop
+        self._read_loop.set_debug(True)
+        self._read_task = self._read_loop.create_task(
+            self._read_socket_on_background(), name="_read_socket_on_background"
+        )
+        self._read_task.add_done_callback(lambda _: self._read_loop.stop())
 
-        self._read_thread_handle = threading.Thread(target=self._read_socket_on_background, daemon=True)
+        self._read_thread_handle = threading.Thread(
+            target=self._read_loop.run_forever, name="_read_socket_on_background"
+        )
+
+    def start_background_reader(self):
+        """Start background worker thread for reading incoming messages."""
         self._read_thread_handle.start()
 
-    def _read_socket_on_background(self):
-        close_on_exit = self._read_loop is None
-        if close_on_exit:
-            self._read_loop = asyncio.new_event_loop()
+    async def _read_socket_on_background(self):
+        logger.debug("Starting background stream reading...")
 
-        _partial_message = b""
-        while not self._reader.at_eof():
-            while self._read_loop.is_running():
-                continue
-
-            try:
-                _raw_data = _partial_message + self._read_loop.run_until_complete(self._reader.readline())
-            except ConnectionResetError:
-                break
-
-            if len(_raw_data) == len(_partial_message):
-                break
-
-            if not _raw_data.endswith(b"\n"):
-                _partial_message += _raw_data
-
-                continue
-
+        try:
             _partial_message = b""
-            _raw_message = _raw_data.removesuffix(b"\n")
-            try:
-                _message = _raw_message
+            async for _new_data in self._reader:
+                try:
+                    _raw_data = _partial_message + _new_data
+                except ConnectionResetError:
+                    break
 
-                for op in self.DECODE_SEQUENCE:
-                    _message = op(_message)
-            except pickle.UnpicklingError as exc:
-                logger.info("Failed to unpickle message from IPC socket.", exc_info=exc)
+                if not _raw_data.endswith(b"\n"):
+                    _partial_message += _raw_data
 
-            with self._message_buffer_lock:
-                self._buffered_messages.append(_message)
-            logger.debug("Put message into read buffer: %s", str(type(_message).__name__))
+                    continue
 
-        if close_on_exit:
-            self._read_loop.close()
+                _partial_message = b""
+                _raw_message = _raw_data.removesuffix(b"\n")
+                try:
+                    _message = _raw_message
+
+                    for op in self.DECODE_SEQUENCE:
+                        _message = op(_message)
+                except pickle.UnpicklingError as exc:
+                    logger.info("Failed to unpickle message from IPC socket.", exc_info=exc)
+
+                with self._message_buffer_lock:
+                    self._buffered_messages.append(_message)
+                logger.debug("Put message into read buffer: %s", str(type(_message).__name__))
+        finally:
+            logger.debug("Stopping background stream reading...")
 
     def available_messages(self) -> int:
         """Return the number of available messages to read from the internal buffer."""
@@ -175,11 +177,17 @@ class IPCCommunicationPair:
 
     async def close(self):
         """Close the streams associated with this object."""
-        self._reader.feed_eof()
-
         try:
             await self._writer.drain()
         except ConnectionResetError:
             pass
 
-        self._writer.close()
+        self._read_loop.call_soon_threadsafe(self._writer.close)
+        self._read_loop.call_soon_threadsafe(self._reader.feed_eof)
+
+        if not self._read_task.done():
+            self._read_loop.call_soon_threadsafe(self._read_task.cancel)
+        self._read_thread_handle.join(timeout=1.0)
+        if self._read_thread_handle.is_alive():
+            raise TimeoutError
+        self._read_loop.close()

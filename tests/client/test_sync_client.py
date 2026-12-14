@@ -146,8 +146,8 @@ class TestWithSingleEnvironment:
         response = python_client.queue_start()
         assert response.success, response.msg
 
-        python_client.wait_for_condition(lambda s: s.worker_environment_state == "running")
-        python_client.wait_for_idle()
+        python_client.wait_for_condition(lambda s: s.worker_environment_state == "running", timeout=10)
+        python_client.wait_for_idle(timeout=10)
 
         history = python_client.history_get()
         assert len(history.items) == 1
@@ -160,8 +160,8 @@ class TestWithSingleEnvironment:
         assert response.item is not None
         assert response.item.execute_method == "execute"
 
-        python_client.wait_for_condition(lambda s: s.worker_environment_state == "running")
-        python_client.wait_for_idle()
+        python_client.wait_for_condition(lambda s: s.worker_environment_state == "running", timeout=10)
+        python_client.wait_for_idle(timeout=10)
 
         history = python_client.history_get()
         assert len(history.items) == 1

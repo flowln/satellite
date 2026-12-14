@@ -1,18 +1,13 @@
-import asyncio
-import atexit
 from collections.abc import Callable
 from functools import partial, update_wrapper, wraps
 import logging
-import os
-import subprocess
-import time
-from typing import Annotated, Any, Literal, no_type_check
+from typing import Annotated, Literal, no_type_check
 from uuid import UUID, uuid4 as create_uuid
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Security, status
 
 from satellite.server.configuration import ManagerConfiguration
-from satellite.server.ipc import IPCCommunicationPair, create_server_from_event_loop
+from satellite.server.environment.manager import EnvironmentManager, EnvironmentType
 from satellite.server.persistence import create_backend_for_configuration
 from satellite.server.security import get_current_user
 from satellite.server.security.main import get_current_user_group
@@ -41,14 +36,11 @@ from ..models import (
     RunEngineRunsResponse,
 )
 from .console import (
-    create_standard_stream_rerouters,
     get_global_log_centralizer,
 )
 from .environment import (
     AbortExecution,
     AbortExecutionResult,
-    CloseEnvironment,
-    CloseEnvironmentResult,
     HaltExecution,
     HaltExecutionResult,
     HealthCheckStatus,
@@ -125,15 +117,11 @@ class QueueManager:
         self._router: APIRouter | None = None
 
         self._persistence_backend = create_backend_for_configuration(self._name, self._configuration)
-
-        self._environment_process_handle: subprocess.Popen | None = None
-        self._environment_conn_server: tuple[asyncio.AbstractEventLoop, asyncio.Server] | None = None
-        self._environment_conn: IPCCommunicationPair | None = None
+        self._environment_manager = EnvironmentManager(EnvironmentType.SUBPROCESS)
+        self._create_environment_callbacks()
 
         self._status = ManagerStatus(manager_uuid=self._uuid)
         self._status_initialized: bool = False
-
-        atexit.register(self._on_exit)
 
         self._logger.info("Server started successfully!")
 
@@ -164,138 +152,111 @@ class QueueManager:
 
         return self._router
 
-    async def _check_for_enqueued_message(self, force_update_status: bool, *, bypass: bool = False) -> Any:
-        """
-        Retrieve a new message from the environment, if available.
+    def _create_environment_callbacks(self):
+        async def on_health_check_status(message: HealthCheckStatus):
+            match message:
+                case HealthCheckStatus(HealthStatus.Opening):
+                    await self._status.update_manager_state("creating_environment")
+                    self._status.worker_environment_exists = True
+                    self._status.worker_environment_state = "initializing"
+                case HealthCheckStatus(HealthStatus.Closing):
+                    await self._status.update_manager_state("closing_environment")
+                    self._status.worker_environment_state = "closing"
+                case HealthCheckStatus(HealthStatus.Idle):
+                    await self._status.update_manager_state("idle")
+                    self._status.worker_environment_state = "idle"
 
-        Parameters
-        ----------
-        force_update_status : bool
-            If True, change the manager state uid and modification time even when
-            the actual state remains the same.
-        bypass : bool, optional
-            If True, return the enqueued message without going through the default handlers.
+                    # Trigger autostart if enabled
+                    if self._status.execution_configuration.autostart_enabled and self._status.items_in_queue != 0:
+                        await self._enqueue_next_item_for_running()
+                case HealthCheckStatus(HealthStatus.Running):
+                    await self._status.update_manager_state("executing_queue")
+                    self._status.worker_environment_state = "running"
 
-        Returns
-        -------
-        None
-            If no new message has arrived.
-        namedtuple
-            If a new message has arrived, the message itself is returned.
+        self._environment_manager.add_observer(HealthCheckStatus, on_health_check_status)
 
-        """
-        if self._environment_conn is None:
-            return
+        async def on_run_provided_item_response(message: RunProvidedItemResponse):
+            match message.execute_method:
+                case "queue":
+                    item = await self._persistence_backend.queue_pop_item()
+                    if item.uid != message.uuid:
+                        self._logger.error(
+                            "Running item with uid '%s', when the item with uid '%s' was expected.",
+                            message.uuid,
+                            item.uid,
+                        )
 
-        if self._environment_conn.available_messages() == 0:
-            return
+                    self._status.items_in_queue -= 1
+                    self._status.plan_queue_uid = create_uuid()
+                    self._status.running_item_uid = item.uid
+                case "execute":
+                    self._status.running_item_uid = message.uuid
 
-        enqueued_message = await self._environment_conn.read_message()
-        return_value = enqueued_message
+        self._environment_manager.add_observer(RunProvidedItemResponse, on_run_provided_item_response)
 
-        self._logger.debug("Received new message from environment: %s", str(enqueued_message))
+        async def on_provided_item_finished(message: ProvidedItemFinished):
+            self._status.running_item_uid = None
 
-        if bypass:
-            return return_value
+            await self._persistence_backend.history_insert_item(message.item, 0)
 
-        match enqueued_message:
-            case CloseEnvironmentResult(_uuid):
-                pass
-            case HealthCheckStatus(HealthStatus.Opening):
-                await self._status.update_manager_state("creating_environment", force=force_update_status)
-                self._status.worker_environment_exists = True
-                self._status.worker_environment_state = "initializing"
-            case HealthCheckStatus(HealthStatus.Closing):
-                await self._status.update_manager_state("closing_environment", force=force_update_status)
-                self._status.worker_environment_state = "closing"
-            case HealthCheckStatus(HealthStatus.Idle):
-                await self._status.update_manager_state("idle", force=force_update_status)
+            self._status.items_in_history += 1
+            self._status.plan_history_uid = create_uuid()
+
+            if self._status.execution_configuration.loop_mode:
+                await self._persistence_backend.queue_insert_item(message.item)
+
+                self._status.items_in_queue += 1
+                self._status.plan_queue_uid = create_uuid()
+
+            stop_execution = (
+                self._status.queue_stop_pending  # User has asked for a stop
+                or self._status.items_in_queue == 0  # No more items to run
+                or message.stop_queue  # A 'queue_stop' instruction has ran
+                or message.item.execute_method == "execute"  # Item was ran from a '/queue/execute' route
+                or (
+                    not self._status.execution_configuration.ignore_errors and message.item.has_failed_execution()
+                )  # The item has failed
+            )
+
+            if stop_execution:
+                self._status.queue_stop_pending = False
+
+                await self._status.update_manager_state("idle")
                 self._status.worker_environment_state = "idle"
 
-                # Trigger autostart if enabled
-                if self._status.execution_configuration.autostart_enabled and self._status.items_in_queue != 0:
-                    await self._enqueue_next_item_for_running()
-            case HealthCheckStatus(HealthStatus.Running):
-                await self._status.update_manager_state("executing_queue", force=force_update_status)
-                self._status.worker_environment_state = "running"
-            case RetrieveAllPlanAnnotationsResult(_uid, _value):
-                pass
-            case RetrieveAllDeviceAnnotationsResult(_uid, _value):
-                pass
-            case RunProvidedItemResponse(uuid):
-                item = await self._persistence_backend.queue_pop_item()
-                if item.uid != uuid:
-                    self._logger.error(
-                        "Running item with uid '%s', when the item with uid '%s' was expected.",
-                        uuid,
-                        item.uid,
-                    )
+                return
 
-                self._status.items_in_queue -= 1
-                self._status.plan_queue_uid = create_uuid()
-                self._status.running_item_uid = item.uid
-            case ProvidedItemFinished(_uuid, item, stop_queue):
-                self._status.running_item_uid = None
+            response = await self._enqueue_next_item_for_running(ignore_manager_state=True)
 
-                await self._persistence_backend.history_insert_item(item, 0)
+            if not response.success:
+                self._logger.error("Failed to start next item in the queue: %s", response.msg)
 
-                self._status.items_in_history += 1
-                self._status.plan_history_uid = create_uuid()
+                await self._status.update_manager_state("idle")
+                self._status.worker_environment_state = "idle"
 
-                if self._status.execution_configuration.loop_mode:
-                    await self._persistence_backend.queue_insert_item(item)
+        self._environment_manager.add_observer(ProvidedItemFinished, on_provided_item_finished)
 
-                    self._status.items_in_queue += 1
-                    self._status.plan_queue_uid = create_uuid()
+        async def on_paused_execution_result(_message: PauseExecutionResult):
+            self._status.worker_environment_state = "pausing"
 
-                stop_execution = (
-                    self._status.queue_stop_pending  # User has asked for a stop
-                    or self._status.items_in_queue == 0  # No more items to run
-                    or stop_queue  # A 'queue_stop' instruction has ran
-                    or item.execute_method == "execute"  # Item was ran from a '/queue/execute' route
-                    or (
-                        not self._status.execution_configuration.ignore_errors and item.has_failed_execution()
-                    )  # The item has failed
-                )
+        self._environment_manager.add_observer(PauseExecutionResult, on_paused_execution_result)
 
-                if stop_execution:
-                    self._status.queue_stop_pending = False
+        async def on_run_engine_paused(_message: RunEnginePaused):
+            await self._status.update_manager_state("paused")
+            self._status.worker_environment_state = "paused"
 
-                    await self._status.update_manager_state("idle", force=force_update_status)
-                    self._status.worker_environment_state = "idle"
+        self._environment_manager.add_observer(RunEnginePaused, on_run_engine_paused)
 
-                    return
+        async def on_run_engine_resumed(_message: RunEngineResumed):
+            await self._status.update_manager_state("executing_queue")
+            self._status.worker_environment_state = "running"
 
-                response = await self._enqueue_next_item_for_running(ignore_manager_state=True)
+        self._environment_manager.add_observer(RunEngineResumed, on_run_engine_resumed)
 
-                if not response.success:
-                    self._logger.error("Failed to start next item in the queue: %s", response.msg)
+        async def on_list_executing_runs_result(message: ListExecutingRunsResult):
+            self._status.run_list_uid = message.run_list_uid
 
-                    await self._status.update_manager_state("idle", force=force_update_status)
-                    self._status.worker_environment_state = "idle"
-
-            case PauseExecutionResult(_uuid, _s, _m):
-                self._status.worker_environment_state = "pausing"
-            case RunEnginePaused():
-                await self._status.update_manager_state("paused", force=force_update_status)
-                self._status.worker_environment_state = "paused"
-            case ResumeExecutionResult(_uuid, _s, _m):
-                pass
-            case RunEngineResumed():
-                await self._status.update_manager_state("executing_queue", force=force_update_status)
-                self._status.worker_environment_state = "running"
-            case StopExecutionResult(_uuid, _s, _m):
-                pass
-            case AbortExecutionResult(_uuid, _s, _m):
-                pass
-            case HaltExecutionResult(_uuid, _s, _m):
-                pass
-            case ListExecutingRunsResult(_uuid, _r, run_list_uid):
-                self._status.run_list_uid = run_list_uid
-            case unhandled:
-                self._logger.warning("Unhandled object from environment sent: %s", repr(unhandled))
-
-        return return_value
+        self._environment_manager.add_observer(ListExecutingRunsResult, on_list_executing_runs_result)
 
     async def check_environment_process(self, force_update_status: bool = False):
         """
@@ -306,7 +267,6 @@ class QueueManager:
         force_update_status : bool
             If True, change the manager state uid and modification time even when
             the actual state remains the same.
-
         """
         if not self._status_initialized:
             self._status.items_in_queue = await self._persistence_backend.queue_length()
@@ -314,90 +274,20 @@ class QueueManager:
 
             self._status_initialized = True
 
-        if self._environment_process_handle is None:
+        environment_state = await self._environment_manager.get_environment_state()
+        if environment_state == "closed":
             await self._status.update_manager_state("idle", force=force_update_status)
 
             self._status.worker_environment_exists = False
             self._status.worker_environment_state = "closed"
-
-        elif (return_code := self._environment_process_handle.poll()) is not None:
-            if return_code != 0:
-                self._logger.warning(
-                    "The environment process has quit with exit code %d.",
-                    return_code,
-                )
-
-            await self._status.update_manager_state("idle", force=force_update_status)
-
-            self._status.worker_environment_exists = False
-            self._status.worker_environment_state = "closed"
-
-            self._environment_process_handle = None
-
-            if self._environment_conn is not None:
-                await self._environment_conn.close()
-                self._environment_conn = None
-
-        while (await self._check_for_enqueued_message(force_update_status)) is not None:
-            pass
-
-    async def _ask_environment(self, req_class: type, rsp_class: type, *args, bypass: bool = False, **kwargs) -> Any:
-        """
-        Ask the environment for something, and wait for it to respond.
-
-        Parameters
-        ----------
-        req_class : type
-            Type of the request to be made to the environment
-        rsp_class : type
-            Type of the response expected from the environment
-        *args : Sequence[typing.Any]
-            Arguments to construct the request object with.
-        bypass : bool, optional
-            If True, bypass the default response handlers.
-        **kwargs : dict[str, typing.Any]
-            Keyword arguments to construct the request object with.
-
-        Returns
-        -------
-        None
-            If the environment did not answer within 5.0 seconds.
-        rsp_class object
-            The response sent by the environment.
-
-        """
-        if self._environment_conn is None:
-            self._logger.error("No connection to the environment has been established.")
-            return
-
-        message_uuid = create_uuid()
-
-        message = req_class(message_uuid, *args, **kwargs)
-        self._logger.debug("Sending message to environment: %s", str(message))
-        await self._environment_conn.send_message(message)
-
-        response = None
-
-        _initial_time = time.time()
-        while time.time() - _initial_time <= 5.0:
-            return_value = await self._check_for_enqueued_message(False, bypass=bypass)
-
-            if return_value is not None and isinstance(return_value, rsp_class) and return_value.uuid == message_uuid:
-                response = return_value
-
-                break
-
-            await asyncio.sleep(0.025)
-
-        return response
 
     async def _retrieve_and_cache_plan_annotations_from_environment(self) -> dict[str, PlanAnnotation] | None:
         # Get current annotations if environment exists
         await self.check_environment_process()
-        if self._environment_process_handle is None:
-            return
 
-        response = await self._ask_environment(RetrieveAllPlanAnnotations, RetrieveAllPlanAnnotationsResult)
+        response = await self._environment_manager.ask_environment(
+            RetrieveAllPlanAnnotations, RetrieveAllPlanAnnotationsResult
+        )
         if response is None:
             self._logger.warning("Failed to retrieve plan annotations response from environment.")
             return
@@ -415,10 +305,10 @@ class QueueManager:
     async def _retrieve_and_cache_device_annotations_from_environment(self) -> dict[str, DeviceAnnotation] | None:
         # Get current annotations if environment exists
         await self.check_environment_process()
-        if self._environment_process_handle is None:
-            return
 
-        response = await self._ask_environment(RetrieveAllDeviceAnnotations, RetrieveAllDeviceAnnotationsResult)
+        response = await self._environment_manager.ask_environment(
+            RetrieveAllDeviceAnnotations, RetrieveAllDeviceAnnotationsResult
+        )
         if response is None:
             self._logger.warning("Failed to retrieve device annotations response from environment.")
             return
@@ -502,7 +392,7 @@ class QueueManager:
             )
             return ret
 
-        if self._environment_process_handle is None or self._environment_conn is None:
+        if await self._environment_manager.get_environment_state() == "closed":
             ret.success = False
             ret.msg = "Failed to start queue: No environment is currently open."
             return ret
@@ -513,7 +403,7 @@ class QueueManager:
             return ret
 
         _, item = await self._persistence_backend.queue_get_item(index=0)
-        await self._environment_conn.send_message(RunProvidedItem(item.uid, item))
+        await self._environment_manager.send_message(RunProvidedItem(item.uid, item))
 
         return ret
 
@@ -698,32 +588,6 @@ class QueueManager:
         """
         return await self.set_queue_mode(auto_start=enable, lock_key=lock_key)
 
-    def _accept_environment_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-        """Callback for a `asyncio.Server` instance when creating a new connection."""
-        if self._environment_conn_server is None:
-            raise RuntimeError
-
-        self._environment_conn_server[0].stop()
-
-        if self._environment_conn is not None:
-            self._logger.error("Creating a new socket connection while there's already an existing one.")
-
-            raise RuntimeError
-
-        self._environment_conn = IPCCommunicationPair(reader, writer, loop=self._environment_conn_server[0])
-
-    async def _wait_for_environment_connection(self, timeout: float = 5.0):
-        if self._environment_conn is not None:
-            return
-        if self._environment_conn_server is None:
-            raise RuntimeError
-
-        async with asyncio.timeout(timeout):
-            loop = asyncio.get_running_loop()
-            connection_loop = self._environment_conn_server[0]
-
-            await loop.run_in_executor(None, lambda: connection_loop.run_forever())
-
     @post_endpoint("/environment/open", dependencies=[Security(get_current_user, scopes=["write:manager:control"])])
     async def environment_open(self, lock_key: str | None = None) -> GenericResponse:
         """
@@ -737,42 +601,23 @@ class QueueManager:
         """
         ret = GenericResponse()
 
-        if self._environment_process_handle is not None and self._environment_process_handle.poll() is None:
+        msg = await self._environment_manager.open_connection(self._name)
+        if msg is not None:
             ret.success = False
-            ret.msg = "Could not open the environment, since it already exists."
+            ret.msg = f"Could not open the environment: {msg}"
             return ret
 
-        if self._environment_conn_server is None:
-            self._environment_conn_server = await create_server_from_event_loop(
-                self._accept_environment_connection, "localhost", 0
-            )
+        async with self._environment_manager.wait_for_environment_response(
+            HealthCheckStatus, {"status": HealthStatus.Opening}
+        ):
+            pass
 
-        port_number = self._environment_conn_server[1].sockets[0].getsockname()[1]
-        self._logger.debug(
-            "Creating environment connection server on host '%s' and port '%d'.",
-            "localhost",
-            port_number,
-        )
+        while self._status.worker_environment_state not in {"idle", "closing", "closed"}:
+            await self.check_environment_process()
 
-        out_pipe = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
-        err_pipe = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
-        _out, _err = create_standard_stream_rerouters(f"satellite.{self._name}.environment.print", out_pipe, err_pipe)
-
-        self._environment_process_handle = subprocess.Popen(
-            [
-                "satellite-server-environment",
-                self._name,
-                str(port_number),
-            ],
-            stdout=_out,
-            stderr=_err,
-        )
-
-        try:
-            await self._wait_for_environment_connection()
-        except TimeoutError:
+        if self._status.worker_environment_state in {"closing", "closed"}:
             ret.success = False
-            ret.msg = "Failed to open environment: Timed out waiting for environment startup."
+            ret.msg = "Failed to open environment: Environment has closed."
             return ret
 
         # Reload annotation caches with the new environment.
@@ -804,14 +649,12 @@ class QueueManager:
         """
         ret = GenericResponse()
 
-        await self.check_environment_process()
-
-        if self._environment_process_handle is None:
+        msg = await self._environment_manager.close_connection()
+        if msg is not None:
             ret.success = False
-            ret.msg = "Could not close the environment, since it is already closed."
+            ret.msg = f"Failed to close environment: {msg}"
             return ret
 
-        await self._ask_environment(CloseEnvironment, CloseEnvironmentResult)
         await self.check_environment_process(force_update_status=True)
 
         return ret
@@ -832,12 +675,11 @@ class QueueManager:
         """
         ret = GenericResponse()
 
-        if self._environment_process_handle is None:
+        msg = self._environment_manager.destroy_connection()
+        if msg is not None:
             ret.success = False
             ret.msg = "Could not destroy the environment, since it is already closed."
             return ret
-
-        self._environment_process_handle.terminate()
 
         await self.check_environment_process(force_update_status=True)
 
@@ -1582,7 +1424,7 @@ class QueueManager:
         if item.uid is None:
             item.uid = create_uuid()
 
-        env_return = await self._ask_environment(RunProvidedItem, RunProvidedItemResponse, item, bypass=True)
+        env_return = await self._environment_manager.ask_environment(RunProvidedItem, RunProvidedItemResponse, item)
         if env_return is None:
             ret.success = False
             ret.msg = "Failed to execute item: Failed to submit item for execution."
@@ -1640,11 +1482,6 @@ class QueueManager:
         if self._status.manager_state == "idle":
             ret.success = False
             ret.msg = "Failed to stop queue: Manager is currently idling."
-            return ret
-
-        if self._environment_process_handle is None:
-            ret.success = False
-            ret.msg = "Failed to stop queue: No environment is currently open."
             return ret
 
         self._status.queue_stop_pending = True
@@ -1709,7 +1546,7 @@ class QueueManager:
 
             return ret
 
-        result: PauseExecutionResult = await self._ask_environment(
+        result: PauseExecutionResult = await self._environment_manager.ask_environment(
             PauseExecution, PauseExecutionResult, is_deferred=(option == "deferred")
         )
 
@@ -1742,7 +1579,9 @@ class QueueManager:
 
             return ret
 
-        result: ResumeExecutionResult = await self._ask_environment(ResumeExecution, ResumeExecutionResult)
+        result: ResumeExecutionResult = await self._environment_manager.ask_environment(
+            ResumeExecution, ResumeExecutionResult
+        )
 
         ret.success = result.succeeded
         if not ret.success:
@@ -1773,7 +1612,9 @@ class QueueManager:
 
             return ret
 
-        result: StopExecutionResult = await self._ask_environment(StopExecution, StopExecutionResult)
+        result: StopExecutionResult = await self._environment_manager.ask_environment(
+            StopExecution, StopExecutionResult
+        )
 
         ret.success = result.succeeded
         if not ret.success:
@@ -1804,7 +1645,9 @@ class QueueManager:
 
             return ret
 
-        result: AbortExecutionResult = await self._ask_environment(AbortExecution, AbortExecutionResult)
+        result: AbortExecutionResult = await self._environment_manager.ask_environment(
+            AbortExecution, AbortExecutionResult
+        )
 
         ret.success = result.succeeded
         if not ret.success:
@@ -1835,7 +1678,9 @@ class QueueManager:
 
             return ret
 
-        result: HaltExecutionResult = await self._ask_environment(HaltExecution, HaltExecutionResult)
+        result: HaltExecutionResult = await self._environment_manager.ask_environment(
+            HaltExecution, HaltExecutionResult
+        )
 
         ret.success = result.succeeded
         if not ret.success:
@@ -1877,7 +1722,7 @@ class QueueManager:
 
         include_open = option in {"active", "open"}
         include_closed = option in {"active", "closed"}
-        result: ListExecutingRunsResult = await self._ask_environment(
+        result: ListExecutingRunsResult = await self._environment_manager.ask_environment(
             ListExecutingRuns, ListExecutingRunsResult, include_open, include_closed
         )
 
@@ -2005,7 +1850,3 @@ class QueueManager:
         # TODO: ret.items = list(filter(group_permissions[user_group].is_device_allowed, existing_device_names))
         ret.items = existing_device_names
         return ret
-
-    def _on_exit(self):
-        if self._environment_process_handle is not None and self._environment_process_handle.poll() is None:
-            self._environment_process_handle.kill()

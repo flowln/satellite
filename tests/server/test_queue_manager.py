@@ -753,9 +753,4 @@ async def test_open_environment_with_error(tmp_path, monkeypatch):
     response_body = response.json()
     assert not response_body["success"], response_body
 
-    response = await client.get("/status")
-    response.raise_for_status()
-
-    response_body = response.json()
-    assert response_body["manager_state"] == "idle", response_body
-    assert not response_body["worker_environment_exists"], response_body
+    await wait_for_idle(client, should_environment_be_alive=False)

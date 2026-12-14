@@ -15,7 +15,7 @@ RetrieveAllDeviceAnnotations = namedtuple("RetrieveAllDeviceAnnotations", ("uuid
 RetrieveAllDeviceAnnotationsResult = namedtuple("RetrieveAllDeviceAnnotationsResult", ("uuid", "value"))
 
 RunProvidedItem = namedtuple("RunProvidedItem", ("uuid", "item"))
-RunProvidedItemResponse = namedtuple("RunProvidedItemResponse", ("uuid"))
+RunProvidedItemResponse = namedtuple("RunProvidedItemResponse", ("uuid", "execute_method"))
 
 ProvidedItemFinished = namedtuple("ProvidedItemFinished", ("uuid", "item", "stop_queue"), defaults=(None, None, False))
 

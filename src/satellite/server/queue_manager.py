@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import AsyncIterable, Callable
 from contextlib import asynccontextmanager
+import copy
 from functools import partial, update_wrapper, wraps
 import logging
 from typing import Annotated, Literal, no_type_check
@@ -9,6 +10,7 @@ from uuid import UUID, uuid4 as create_uuid
 from fastapi import (
     APIRouter,
     Body,
+    Depends,
     Header,
     HTTPException,
     Query,
@@ -184,14 +186,17 @@ class QueueManager:
 
         self._router = APIRouter()
 
+        if extra_dependencies is None:
+            extra_dependencies = []
+        extra_dependencies.append(Depends(self._validate_lock_key))
+
         for method, func, args, kwargs in API_ROUTES:
             endpoint = partial(func, self)
             endpoint = update_wrapper(endpoint, func, assigned=("__doc__", "__name__", "__qualname__"))
             del endpoint.__wrapped__
 
+            kwargs = copy.deepcopy(kwargs)
             if method != "websocket":
-                if extra_dependencies is None:
-                    extra_dependencies = []
                 if "dependencies" in kwargs:
                     kwargs["dependencies"].extend(extra_dependencies)
                 else:

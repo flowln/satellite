@@ -5,8 +5,8 @@ Instead, check 'main.py' for the logic that generates it or,
 if applicable, change the final client code in 'client.py' instead.
 
 This file was generated at:
-Date: 2026-08-17T22:41+00:00
-Git revision: f3da6750388e0281f9978bb484f6cfd858f1a5ce
+Date: 2026-12-14T17:48+00:00
+Git revision: 0d59cf04972fbf675fcc08e178db4074dbe5a7a3
 """
 
 from abc import abstractmethod

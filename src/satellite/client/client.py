@@ -386,6 +386,11 @@ class SyncClient(BaseSyncClient):
         self._client = AsyncClient(server_address, queue_name, **kwargs)
 
     @property
+    def base_client(self) -> BaseAsyncClient:
+        """Base async-aware client object for this implementation."""
+        return self._client
+
+    @property
     def lock_key(self) -> str | None:
         """Client-wide lock key to use in requests that need it."""
         return cast(AsyncClient, self._client).lock_key

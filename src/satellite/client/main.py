@@ -182,6 +182,8 @@ def _generate_async_implementation(node: ast.AsyncFunctionDef, endpoint: str, en
                     return_type_conversion=return_type_conversion,
                 )
             )
+        case "WEBSOCKET":
+            pass
         case _:
             raise RuntimeError(
                 f"Failed to generate implementation for '{endpoint}': Unrecognized type: {endpoint_type}"
@@ -213,6 +215,8 @@ def _generate_sync_implementation(node: ast.FunctionDef, endpoint: str, endpoint
                     return_type_conversion=return_type_conversion,
                 )
             )
+        case "WEBSOCKET":
+            pass
         case _:
             raise RuntimeError(
                 f"Failed to generate implementation for '{endpoint}': Unrecognized type: {endpoint_type}"
@@ -301,7 +305,8 @@ def _clear_fastapi_dependencies_from_args(node: ast.AsyncFunctionDef) -> ast.Asy
     return node
 
 
-def _is_fastapi_decorator(node: ast.expr) -> bool:
+def _is_valid_fastapi_decorator(node: ast.expr) -> bool:
+    # Check that the decorator refers to a FastAPI API route.
     if not isinstance(node, ast.Call):
         return False
     if not isinstance(node.func, ast.Name):
@@ -310,6 +315,19 @@ def _is_fastapi_decorator(node: ast.expr) -> bool:
         return False
     if not isinstance(node.args[0], ast.Constant):
         return False
+
+    # Check that the decorator is valid for adding to the client API.
+    for argument in node.keywords:
+        match argument:
+            # Don't include APIs not added to the OpenAPI schema (mostly testing APIs).
+            case ast.keyword("include_in_schema", ast.Constant(False, _)):
+                return False
+            # Don't include SSE-related APIs.
+            case ast.keyword("response_class", ast.Name("EventSourceResponse", _)):
+                return False
+            case _:
+                pass
+
     return True
 
 
@@ -325,7 +343,7 @@ def _parse_and_generate_from_class_node(class_node: ast.ClassDef, package_root: 
         node.name = endpoint.replace("/", "_").removeprefix("_")
 
         node = _clear_fastapi_dependencies_from_args(node)
-        node.decorator_list = [_node for _node in node.decorator_list if not _is_fastapi_decorator(_node)]
+        node.decorator_list = [_node for _node in node.decorator_list if not _is_valid_fastapi_decorator(_node)]
 
         for _output_node in finished_node.body:
             if not isinstance(_output_node, ast.ClassDef):
@@ -335,7 +353,8 @@ def _parse_and_generate_from_class_node(class_node: ast.ClassDef, package_root: 
                 # Keep only the docstring, and add the new logic
                 node.body = [node.body[0], _generate_async_implementation(node, endpoint, endpoint_type)]
 
-                _output_node.body.append(copy.deepcopy(node))
+                if all(x is not None for x in node.body):
+                    _output_node.body.append(copy.deepcopy(node))
             else:
                 sync_node = ast.FunctionDef(
                     node.name,
@@ -354,13 +373,14 @@ def _parse_and_generate_from_class_node(class_node: ast.ClassDef, package_root: 
                 # Keep only the docstring, and add the new logic
                 sync_node.body = [sync_node.body[0], _generate_sync_implementation(sync_node, endpoint, endpoint_type)]
 
-                _output_node.body.append(sync_node)
+                if all(x is not None for x in sync_node.body):
+                    _output_node.body.append(sync_node)
 
     for _node in class_node.body:
         match _node:
             case ast.AsyncFunctionDef(_, _, _, _decorators, _, _, _):
                 for idx, _decorator in enumerate(_node.decorator_list):
-                    if not _is_fastapi_decorator(_decorator):
+                    if not _is_valid_fastapi_decorator(_decorator):
                         continue
 
                     endpoint = str(_decorator.args[0].value)  # ty: ignore

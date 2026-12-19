@@ -270,7 +270,27 @@ class StatusWatcher(_StateWatcher):
 
     Examples
     --------
-    >>> watcher = StatusWatcher()
+    >>> watcher = StatusWatcher.for_client(client, WatchMethod.POLLING, polling_time=0.5)
+    ... watcher.add_callback(lambda status: print(status))
+    ... watcher.start()
+    ... <...>
+    ... watcher.stop()
+
+    Watch status changes via polling every 0.5 seconds, printing the new
+    status every time it changes.
+
+    >>> _current_status = {}
+    ... def _update_status(new_status: dict):
+    ...     nonlocal _current_status
+    ...     _current_status = new_status
+    ...
+    ... watcher = StatusWatcher.for_client(client, WatchMethod.SERVER_SENT_EVENTS)
+    ... watcher.add_callback(_update_status)
+    ... watcher.start()
+    ... <...>
+    ... watcher.stop()
+
+    Watch status changes via SSE, updating a local variable every time it updates.
     """
 
     def _polling_endpoint_name(self) -> str:
@@ -287,7 +307,33 @@ class StatusWatcher(_StateWatcher):
 
 
 class ConsoleWatcher(_StateWatcher):
-    """Threaded watcher object for monitoring changes in the console output on the remote server."""
+    """
+    Threaded watcher object for monitoring changes in the console output on the remote server.
+
+    Examples
+    --------
+    >>> watcher = ConsoleWatcher.for_client(client, WatchMethod.POLLING, polling_time=0.5)
+    ... watcher.add_callback(lambda console_lines: print("\\n".join(console_lines["lines"])))
+    ... watcher.start()
+    ... <...>
+    ... watcher.stop()
+
+    Watch for new console lines via polling every 0.5 seconds, printing the new lines
+    every time they are logged.
+
+    >>> _console_lines = []
+    ... def _update_console_lines(new_console_lines: dict):
+    ...     nonlocal _console_lines
+    ...     _console_lines.extend(new_console_lines["lines"])
+    ...
+    ... watcher = ConsoleWatcher.for_client(client, WatchMethod.SERVER_SENT_EVENTS)
+    ... watcher.add_callback(_update_console_lines)
+    ... watcher.start()
+    ... <...>
+    ... watcher.stop()
+
+    Watch for new console lines via SSE, updating a local variable every time it updates.
+    """
 
     def _polling_endpoint_name(self) -> str:
         if self._last_received_uid is not None:
